@@ -9,7 +9,8 @@ import statistics
 import csv 
 
 # db import
-from sqlalchemy import create_engine, types
+from sqlalchemy import create_engine, inspect, table, types
+from sqlalchemy.engine import URL
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extensions import register_adapter, AsIs
@@ -22,6 +23,20 @@ import os
 import cairosvg
 import random
 # ____________________________________________________________________________________________________________________________________________________
+
+def _ensure_database(host, user, password, port, database):
+    # Connect to the maintenance database, not an implicit database named after the user.
+    conn = psycopg2.connect(dbname="postgres", host=host, user=user, password=password, port=port)
+    try:
+        conn.autocommit = True
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT datname FROM pg_catalog.pg_database WHERE datname = %s", (database,))
+            if cursor.fetchone() is None:
+                cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+                print("Database created successfully........")
+    finally:
+        conn.close()
+
 
 def connect_to_db(host, user, password, port, database):
     """
@@ -39,25 +54,7 @@ def connect_to_db(host, user, password, port, database):
                The connection object can be used to execute SQL commands, and the cursor object
                is used to traverse the records from the result set.
     """
-    # Connexion au serveur PostgreSQL
-    conn = psycopg2.connect(
-        host=host,
-        user=user,
-        password=password,
-        port=port)
-
-    cursor = conn.cursor()
-    conn.autocommit = True
-
-    # Vérifier si la base de données existe déjà
-    cursor.execute("SELECT datname FROM pg_catalog.pg_database WHERE datname = %s", (database,))
-    if cursor.fetchone() == None:
-        # Créer la base de données si elle n'existe pas
-        cursor.execute("CREATE DATABASE "+database)
-        print("Database created successfully........")
-        cursor.close()
-        conn.close()
-
+    _ensure_database(host, user, password, port, database)
     # Connexion à la base de données spécifiée
     print("connecting to database...........")
     conn = psycopg2.connect(
@@ -71,7 +68,7 @@ def connect_to_db(host, user, password, port, database):
     print("Connection successful!")
     return conn, cursor
 # ____________________________________________________________________________________________________________________________________________________
-def create_table_from_dataframe(df1, table_name, user, password, host, port, database, cur):
+def create_table_from_dataframe(df1, table_name, user, password, host, port, database, cur=None):
     """
     Creates a PostgreSQL table from a pandas DataFrame.
 
@@ -88,15 +85,13 @@ def create_table_from_dataframe(df1, table_name, user, password, host, port, dat
         None
     """
 
-    # Construct the database URI
-    database_uri = 'postgresql://' + user + ':' + password + '@' + host + ':' + str(port) + '/' + database
+    # Keep credentials separate from URL syntax, including passwords containing @ or /.
+    database_uri = URL.create("postgresql+psycopg2", username=user, password=password,
+                              host=host, port=port, database=database)
 
     # Make a copy of the DataFrame and convert column names to lowercase
     df = df1.copy()
     df.columns = map(str.lower, df.columns)
-
-    # Create a SQLAlchemy engine
-    engine = create_engine(database_uri)
 
     # Get column names and types from the DataFrame
     columns = df.dtypes.reset_index()
@@ -125,30 +120,18 @@ def create_table_from_dataframe(df1, table_name, user, password, host, port, dat
     # Replace NaN values with None (SQL NULL)
     df = df.where(pd.notna(df), None)
 
-    # Clean and format table name
+    # Check, clear and write the same table in one transaction. SQLAlchemy quotes identifiers.
     table_name = table_name.lower().replace(' ', '')
-
-
-        ###############################to delete
-    # cur.execute(f"DROP TABLE IF EXISTS {table_name};")
-    cur.execute(f"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = '{table_name}');")
-    table_exists = cur.fetchone()[0]
-
-    if table_exists:
-        # Delete all rows from the table
-        cur.execute(f"DELETE FROM {table_name};")
-
-    #     print(f"All rows from table '{table_name}' deleted successfully.")
-    # else:
-    #     print(f"Table '{table_name}' does not exist.")
-
-        ###############################to delete
-
-    # Create the table
-    df.to_sql(table_name, engine, index=False, if_exists='append', dtype=dtype_dict)
-
-    # Close the database connection
-    # engine.dispose()
+    engine = create_engine(database_uri)
+    try:
+        with engine.begin() as connection:
+            inspector = inspect(connection)
+            schema = inspector.default_schema_name
+            if inspector.has_table(table_name, schema=schema):
+                connection.execute(table(table_name, schema=schema).delete())
+            df.to_sql(table_name, connection, schema=schema, index=False, if_exists='append', dtype=dtype_dict)
+    finally:
+        engine.dispose()
 # ____________________________________________________________________________________________________________________________________________________
 
 def show_graphical_info(bn):
@@ -320,35 +303,15 @@ def save_output_files(title, tables_df, bn, size, timestamp_str, missing_rate,
     f.write(dtypes_str)
     f.write("\n")
 
-  # storing the generated dbs 
+  # CSV mode never opens a database connection. Set up a database only for modes 1/2.
+  if storing_option in (1, 2):
+      _ensure_database(host, user, password, port, database)
   for table_name, table_df in tables_df.items():
-    csv_file_path = f"{directory_example}/{table_name}.csv"
-
-    # storing option 0: save as CSV files only
-    if storing_option == 0:
+    if storing_option in (0, 2):
+        csv_file_path = f"{directory_example}/{table_name}.csv"
         table_df.to_csv(csv_file_path, index=False)
-
-    # storing option 1: save in the Postgres DB only
-    elif storing_option == 1:
-        # Connect to the database
-        conn, cursor = connect_to_db(host, user, password, port, database)
-        create_table_from_dataframe(table_df, table_name, user, password, host, port, database, cursor)
-        print("closing connection ...................")
-        # Close the database connection
-        cursor.close()
-        conn.close()
-
-    # storing option 2: save in both CSV and Postgres DB
-    elif storing_option == 2:
-        table_df.to_csv(csv_file_path, index=False)
-        # Connect to the database
-        conn, cursor = connect_to_db(host, user, password, port, database)
-        create_table_from_dataframe(table_df, table_name, user, password, host, port, database, cursor)
-        print("closing connection ...................")
-        # Close the database connection
-        cursor.close()
-        conn.close()
-
+    if storing_option in (1, 2):
+        create_table_from_dataframe(table_df, table_name, user, password, host, port, database)
 
   # storing the graphical format of the Bayesian network
   output_png_path = directory_example+'/'+"bn.png"

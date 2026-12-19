@@ -84,27 +84,22 @@ mar_functions = [
 
 functions = mar_functions+mnar_functions
 from src.data_generation import synthetic_data_experiment
+from src.database_config import database_settings
 
 def main():
     # Configuration Parameters
     ####################################################################################################
-    host = "localhost"        # Database host address
-    user = "postgres"         # Database username
-    password = "postgres"     # Database password
-    port = 5432               # Database port
     db_size = 30000         # The size of the dataset to be generated
     miss_rate = 0.1          # The rate at which values will be missing in the dataset
     storing_option = 0        # 0 = Save as CSV files, 1 = Save in Postgres, 2 = Save in both
+    db_settings = database_settings(storing_option)
     Bayesian_network = recoverable_mnar_1(miss_rate)
     ####################################################################################################
 
     
     bn, var_indicator, relation_name = Bayesian_network
     synthetic_data_experiment(
-        host=host,
-        user=user,
-        password=password,
-        port=port,
+        **db_settings,
         database=relation_name,
         bn=bn,
         db_size=db_size,
